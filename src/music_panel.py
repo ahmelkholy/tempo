@@ -666,13 +666,13 @@ class MusicPanel(tk.Frame):
                 if status.get("public_mix")
                 else "Personal YouTube Mix"
             )
-        if (
-            (
-                status.get("public_mix")
-                or (not status["is_playing"] and self._selected_mix())
+        if status.get("youtube_browser") == "chrome" and (
+            status.get("public_mix")
+            or (
+                not status["is_playing"]
+                and self._selected_mix()
+                and self._config.get("chrome_mix_connection") is False
             )
-            and status.get("youtube_browser") == "chrome"
-            and self._config.get("chrome_mix_connection") is False
         ):
             self.connect_button.grid(
                 row=7, column=0, columnspan=2, sticky="w", pady=(6, 0)

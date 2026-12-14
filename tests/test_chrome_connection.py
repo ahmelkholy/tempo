@@ -169,3 +169,37 @@ def test_verified_connection_preserves_the_current_public_queue_and_pause(
     send.assert_not_called()
     assert player.mpv_process is process and player.playback_state == "paused"
     assert ConfigManager(config.config_path).get("chrome_mix_connection")
+
+
+def test_source_checkout_and_app_share_one_chrome_pairing(monkeypatch, tmp_path):
+    import src.system as system
+
+    monkeypatch.delenv("FOCUS_HOME", raising=False)
+    checkout, user = tmp_path / "checkout", tmp_path / "user"
+    checkout.mkdir()
+    monkeypatch.setattr(system, "APP_HOME", checkout)
+    monkeypatch.setattr(system, "_user_app_home", lambda: user)
+    shared = user / "data" / "chrome-mix"
+    assert system.chrome_mix_folder(ConfigManager(checkout / "config.yml")) == shared
+    assert prepare_extension(ConfigManager(checkout / "config.yml")) == shared
+    # A config kept elsewhere, such as a test or portable copy, stays separate.
+    other = tmp_path / "other" / "config.yml"
+    assert system.chrome_mix_folder(ConfigManager(other)) == (
+        other.parent / "data" / "chrome-mix"
+    )
+
+
+def test_older_extension_copy_is_kept_current_and_paired(monkeypatch, tmp_path):
+    import src.system as system
+
+    monkeypatch.delenv("FOCUS_HOME", raising=False)
+    checkout, user = tmp_path / "checkout", tmp_path / "user"
+    legacy = checkout / "data" / "chrome-mix"
+    legacy.mkdir(parents=True)
+    (legacy / "manifest.json").write_text("{}")
+    (legacy / "pairing.json").write_text(json.dumps("a" * 64))
+    monkeypatch.setattr(system, "APP_HOME", checkout)
+    monkeypatch.setattr(system, "_user_app_home", lambda: user)
+    folder = prepare_extension(ConfigManager(checkout / "config.yml"))
+    for name in ("pairing.json", "mix.js", "connect.js", "manifest.json"):
+        assert (legacy / name).read_text() == (folder / name).read_text()

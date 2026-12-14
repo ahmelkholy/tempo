@@ -236,9 +236,7 @@ class UltimateFocusLauncher:
 
     def connect_google_tasks(self, credentials_path: Optional[str] = None) -> None:
         """Launch browser-based Google Tasks OAuth from the CLI."""
-        google_integration = create_google_integration(
-            Path.home() / ".ultimate-focus-timer"
-        )
+        google_integration = create_google_integration()
         source_path = Path(credentials_path).expanduser() if credentials_path else None
 
         try:
@@ -261,9 +259,7 @@ class UltimateFocusLauncher:
 
     def disconnect_google_tasks(self) -> None:
         """Disconnect Google Tasks on this device."""
-        google_integration = create_google_integration(
-            Path.home() / ".ultimate-focus-timer"
-        )
+        google_integration = create_google_integration()
         try:
             google_integration.disconnect()
         except Exception as exc:

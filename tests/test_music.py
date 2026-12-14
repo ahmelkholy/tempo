@@ -704,3 +704,64 @@ def test_each_controller_uses_its_own_windows_pipe(monkeypatch, tmp_path):
         music.pid_file = tmp_path / "player.pid"
         assert music.start_music("https://example.com/a.mp3")
     assert first.ipc_socket != second.ipc_socket
+
+
+def test_personal_my_mix_falls_back_to_the_songs_public_radio(monkeypatch, tmp_path):
+    from urllib.parse import parse_qs, urlsplit
+
+    music = controller(monkeypatch, tmp_path)
+    music.pid_file = tmp_path / "player.pid"
+    music.config.set("youtube_browser", "chrome")
+    url = (
+        "https://www.youtube.com/watch?v=sJL3NuTkfRU"
+        "&list=RDMMsJL3NuTkfRU&start_radio=1"
+    )
+    launch = Mock(return_value=Mock(pid=123))
+    monkeypatch.setattr("src.system.subprocess.Popen", launch)
+    monkeypatch.setattr("src.system.threading.Thread", Mock())
+    monkeypatch.setattr("src.system._mac_music_proxy", lambda: "")
+    assert music.start_music(url)
+    # Signed in, the personal Mix is requested as pasted.
+    assert launch.call_args.kwargs["env"]["FOCUS_MIX_ID"] == "RDMMsJL3NuTkfRU"
+    music._handle_player_line(
+        music.mpv_process,
+        "ERROR: [focus:mix] Focus Mix: YouTube did not return the radio queue",
+    )
+    music._player_finished(music.mpv_process, 2)
+    assert launch.call_count == 2
+    env = launch.call_args.kwargs["env"]
+    assert env["FOCUS_MIX_ID"] == "RDsJL3NuTkfRU" and "FOCUS_MIX_ACCOUNT" not in env
+    query = parse_qs(urlsplit(launch.call_args.args[0][-1]).query)
+    assert query["list"] == ["RDsJL3NuTkfRU"] and query["v"] == ["sJL3NuTkfRU"]
+    assert music.current_playlist == url and not music.last_error
+
+    # With Chrome turned off for Mixes, the public radio is used at once.
+    music.config.set("chrome_mix_connection", False)
+    assert music.change_playlist(url)
+    assert launch.call_args.kwargs["env"]["FOCUS_MIX_ID"] == "RDsJL3NuTkfRU"
+
+
+def test_pairing_failure_plays_public_once_and_keeps_personal_mix_on(
+    monkeypatch, tmp_path
+):
+    music = controller(monkeypatch, tmp_path)
+    music.pid_file = tmp_path / "player.pid"
+    music.config.set("youtube_browser", "chrome")
+    music.config.set("chrome_mix_connection", True)
+    launch = Mock(return_value=Mock(pid=123))
+    monkeypatch.setattr("src.system.subprocess.Popen", launch)
+    monkeypatch.setattr("src.system.threading.Thread", Mock())
+    monkeypatch.setattr("src.system._mac_music_proxy", lambda: "")
+    url = "https://www.youtube.com/watch?v=sJL3NuTkfRU&list=RDMMsJL3NuTkfRU"
+    assert music.start_music(url)
+    music._handle_player_line(
+        music.mpv_process, "ERROR: Focus Chrome connection: pairing"
+    )
+    music._player_finished(music.mpv_process, 2)
+    env = launch.call_args.kwargs["env"]
+    assert env["FOCUS_MIX_ID"] == "RDsJL3NuTkfRU" and "FOCUS_MIX_CONNECTION" not in env
+    assert music.config.get("chrome_mix_connection") is True
+    # The next start asks Chrome for the personal Mix again.
+    assert music.change_playlist(url)
+    env = launch.call_args.kwargs["env"]
+    assert env["FOCUS_MIX_ID"] == "RDMMsJL3NuTkfRU" and env["FOCUS_MIX_CONNECTION"]

@@ -967,6 +967,7 @@ class Task:
     created_at: str = ""
     updated_at: str = ""
     completed_at: Optional[str] = None
+    google_list_id: Optional[str] = None
 
     def __post_init__(self):
         if not self.created_at:
@@ -989,12 +990,10 @@ class Task:
 
     def add_pomodoro(self):
         self.pomodoros_completed += 1
-        self.touch()
 
     def remove_pomodoro(self):
         if self.pomodoros_completed > 0:
             self.pomodoros_completed -= 1
-            self.touch()
 
     def to_dict(self) -> Dict:
         return asdict(self)
@@ -1005,11 +1004,7 @@ class Task:
 
 
 class TaskManager:
-    """Manages daily tasks for the focus timer.
-
-    File writes are performed in a background thread to avoid blocking
-    the Tkinter main loop.  A threading.Lock serialises concurrent writes.
-    """
+    """Persist local edits immediately and send queued Google changes off the UI thread."""
 
     def __init__(
         self,
@@ -1021,14 +1016,31 @@ class TaskManager:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.tasks_file = self.data_dir / "daily_tasks.json" if data_dir else TASKS_FILE
         self.tasks: Dict[str, List[Task]] = {}
-        self._lock = threading.Lock()
-        self._sync_lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._cloud_lock = threading.RLock()
+        self._queue_worker = None
+        self._queue_requested = False
+        self._google_checkpoint = None
         self.google_integration = google_integration
         self.google_task_list_id = google_task_list_id or DEFAULT_TASK_LIST_ID
         self._sync_queue_file = self.data_dir / "sync_queue.json"
         self._dead_sync_queue_file = self.data_dir / "sync_queue.dead.json"
         self._sync_queue: List[Dict[str, Any]] = self._load_sync_queue()
         self._sync_states: Dict[str, str] = {}
+        if self._dead_sync_queue_file.is_file():
+            try:
+                entries = json.loads(
+                    self._dead_sync_queue_file.read_text(encoding="utf-8")
+                )
+                self._sync_states.update(
+                    {
+                        e["task_id"]: "error"
+                        for e in entries
+                        if isinstance(e, dict) and e.get("task_id")
+                    }
+                )
+            except (OSError, ValueError, TypeError):
+                logger.warning("Could not read the saved sync failures")
         self.load_tasks()
         # Try flushing any queued operations on startup without blocking the caller
         if self.google_integration:
@@ -1045,16 +1057,19 @@ class TaskManager:
 
     def get_all_tasks(self) -> List[Task]:
         """Return every task across all stored days, newest days first."""
-        tasks: List[Task] = []
-        for date_key in sorted(self.tasks.keys(), reverse=True):
-            tasks.extend(self.tasks[date_key])
-        return tasks
+        with self._lock:
+            return [
+                task
+                for day in sorted(self.tasks, reverse=True)
+                for task in self.tasks[day]
+            ]
 
     def _find_task_location(self, task_id: str):
         """Find the day bucket and index for a task id."""
-        for date_key, index, task in self._all_task_entries():
-            if task.id == task_id:
-                return date_key, index, task
+        with self._lock:
+            for date_key, index, task in self._all_task_entries():
+                if task.id == task_id:
+                    return date_key, index, task
         return None, None, None
 
     def _day_key_from_timestamp(self, value: Optional[str]) -> Optional[str]:
@@ -1124,11 +1139,12 @@ class TaskManager:
         task_list_id: Optional[str] = None,
     ) -> None:
         """Attach Google integration after construction."""
-        self.google_integration = integration
-        if task_list_id:
-            self.google_task_list_id = task_list_id
-        if self.google_integration:
-            self._process_sync_queue_async()
+        with self._lock:
+            self.google_integration = integration
+            if task_list_id:
+                self.google_task_list_id = task_list_id
+            self._google_checkpoint = None
+        self._process_sync_queue_async()
 
     def _can_sync(self) -> bool:
         return bool(
@@ -1155,234 +1171,183 @@ class TaskManager:
         return []
 
     def _save_sync_queue(self) -> None:
-        try:
-            _atomic_write_text(
-                self._sync_queue_file,
-                json.dumps(self._sync_queue, indent=2, ensure_ascii=False),
-            )
-        except OSError:
-            logger.exception("Error saving sync queue")
+        _atomic_write_text(
+            self._sync_queue_file,
+            json.dumps(self._sync_queue, indent=2, ensure_ascii=False),
+        )
 
     def _append_dead_sync_entry(self, entry: Dict[str, Any], reason: str) -> None:
-        """Preserve exhausted sync actions without retrying them forever."""
-        dead_entries: List[Dict[str, Any]] = []
+        """Archive an unprocessable change before removing it from the live queue."""
+        path = self._dead_sync_queue_file
         try:
-            if self._dead_sync_queue_file.exists():
-                with open(self._dead_sync_queue_file, "r", encoding="utf-8") as fh:
-                    loaded = json.load(fh)
-                if isinstance(loaded, list):
-                    dead_entries = loaded
-        except (OSError, json.JSONDecodeError):
-            logger.exception("Could not read dead sync queue; replacing it")
-
-        dead_entry = dict(entry)
-        dead_entry["dead_reason"] = reason
-        dead_entry["dead_at"] = datetime.now().isoformat()
-        dead_entries.append(dead_entry)
-        try:
-            _atomic_write_text(
-                self._dead_sync_queue_file,
-                json.dumps(dead_entries, indent=2, ensure_ascii=False),
-            )
-        except OSError:
-            logger.exception("Error saving dead sync queue")
+            archive = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(archive, list):
+                raise ValueError("Expected a list")
+        except FileNotFoundError:
+            archive = []
+        except ValueError:
+            if _quarantine_file(path, "corrupt") is None:
+                raise
+            archive = []
+        archive.append(
+            {**entry, "dead_reason": reason, "dead_at": datetime.now().isoformat()}
+        )
+        _atomic_write_text(path, json.dumps(archive, indent=2, ensure_ascii=False))
 
     @staticmethod
     def _next_sync_delay_seconds(retries: int) -> int:
         delay = SYNC_RETRY_BASE_SECONDS * (2 ** max(0, retries - 1))
         return min(SYNC_RETRY_MAX_SECONDS, delay)
 
-    def _process_sync_queue_async(self, force: bool = False) -> None:
-        threading.Thread(
-            target=self._process_sync_queue, args=(force,), daemon=True
-        ).start()
+    def _process_sync_queue_async(self) -> None:
+        with self._lock:
+            if not self._can_sync() or not self._sync_queue:
+                return
+            self._queue_requested = True
+            if self._queue_worker is None:
+                self._queue_worker = threading.Thread(
+                    target=self._flush_changes, daemon=True
+                )
+                self._queue_worker.start()
 
-    def _process_sync_queue(self, force: bool = False) -> None:
-        if not self._can_sync():
-            return
-        now = time.time()
-        with self._sync_lock:
-            remaining: List[Dict[str, Any]] = []
-            for entry in list(self._sync_queue):
-                if entry.get("retries", 0) >= MAX_SYNC_RETRIES:
-                    self._append_dead_sync_entry(entry, "max_retries_exceeded")
+    def _flush_changes(self):
+        while True:
+            with self._lock:
+                if not self._queue_requested:
+                    self._queue_worker = None
+                    return
+                self._queue_requested = False
+            try:
+                self._process_sync_queue()
+            except Exception:
+                logger.exception("Could not flush pending Google Tasks changes")
+                with self._lock:
+                    self._queue_worker = None
+                return
+
+    def _process_sync_queue(self, force: bool = False):
+        counts = {"pushed": 0, "updated": 0}
+        with self._cloud_lock:
+            if not self._can_sync():
+                return counts
+            with self._lock:
+                pending = list(self._sync_queue)
+            for entry in pending:
+                with self._lock:
+                    if entry not in self._sync_queue or (
+                        not force and entry.get("next_attempt", 0) > time.time()
+                    ):
+                        continue
+                    task = self.get_task_by_id(entry.get("task_id"))
+                    if task is None and entry.get("action") != "delete":
+                        self._append_dead_sync_entry(entry, "missing_local_task")
+                        self._sync_queue.remove(entry)
+                        self._save_sync_queue()
+                        continue
+                    google_id = (task.google_id if task else None) or entry.get(
+                        "google_id"
+                    )
+                success = False
+                if entry.get("retries", 0) < MAX_SYNC_RETRIES:
+                    try:
+                        success = self._send_change(entry, google_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "Google Tasks %s failed: %s",
+                            entry["action"],
+                            type(exc).__name__,
+                        )
+                with self._lock:
+                    if success:
+                        key = (
+                            "pushed"
+                            if not google_id and entry["action"] != "delete"
+                            else "updated"
+                        )
+                        counts[key] += 1
+                    if entry not in self._sync_queue:
+                        continue  # A newer local edit replaced this one in flight.
                     task_id = entry.get("task_id")
-                    if task_id:
-                        self._sync_states[task_id] = "error"
-                    continue
-                next_attempt = entry.get("next_attempt", 0)
-                if not force and next_attempt > now:
-                    remaining.append(entry)
-                    continue
-                success = self._perform_sync_action(entry)
-                if success:
-                    continue
-                entry["retries"] = entry.get("retries", 0) + 1
-                if entry["retries"] >= MAX_SYNC_RETRIES:
-                    self._append_dead_sync_entry(entry, "max_retries_exceeded")
-                    if task_id := entry.get("task_id"):
-                        self._sync_states[task_id] = "error"
-                    continue
-                delay = self._next_sync_delay_seconds(entry["retries"])
-                entry["next_attempt"] = now + delay
-                remaining.append(entry)
-            self._sync_queue = remaining
-            self._save_sync_queue()
+                    if success:
+                        self._sync_queue.remove(entry)
+                        self._sync_states[task_id] = "synced"
+                    else:
+                        retries = entry["retries"] = entry.get("retries", 0) + 1
+                        if retries >= MAX_SYNC_RETRIES:
+                            self._append_dead_sync_entry(entry, "max_retries_exceeded")
+                            self._sync_queue.remove(entry)
+                            self._sync_states[task_id] = "error"
+                        else:
+                            entry["next_attempt"] = (
+                                time.time() + self._next_sync_delay_seconds(retries)
+                            )
+                    self._save_sync_queue()
+        return counts
 
     def _enqueue_sync(self, action: str, task: Task) -> None:
-        payload = task.to_dict()
-        entry = {
-            "action": action,
-            "task_id": task.id,
-            "google_id": task.google_id,
-            "payload": payload,
-            "retries": 0,
-            "next_attempt": time.time(),
-        }
-        with self._sync_lock:
+        with self._lock:
             self._sync_states[task.id] = "pending"
-            if action == "delete":
-                self._sync_queue = [
-                    old for old in self._sync_queue if old.get("task_id") != task.id
-                ]
-            else:
-                self._sync_queue = [
-                    old
-                    for old in self._sync_queue
-                    if not (
-                        old.get("task_id") == task.id and old.get("action") == action
-                    )
-                ]
-            self._sync_queue.append(entry)
+            self._sync_queue = [
+                old for old in self._sync_queue if old.get("task_id") != task.id
+            ]
+            self._sync_queue.append(
+                {
+                    "action": action,
+                    "task_id": task.id,
+                    "google_id": task.google_id,
+                    "list_id": task.google_list_id or self.google_task_list_id,
+                    "payload": task.to_dict(),
+                    "retries": 0,
+                    "next_attempt": 0,
+                }
+            )
             self._save_sync_queue()
 
-    def _perform_sync_action(self, entry: Dict[str, Any]) -> bool:
-        if not self._can_sync():
-            return False
-        action = entry.get("action")
-        payload: Dict[str, Any] = entry.get("payload", {})
-        task_id = entry.get("task_id")
-        task = self.get_task_by_id(task_id) if task_id else None
-        google_id = (task.google_id if task else None) or entry.get("google_id")
-        try:
-            if action == "create":
-                result = self.google_integration.create_task(
-                    self.google_task_list_id,
-                    payload.get("title", ""),
-                    payload.get("description", ""),
-                )
-                if result and result.get("id"):
-                    google_id = result["id"]
-                    if task:
-                        task.google_id = google_id
-                        self.save_tasks()
-                    self._sync_states[task_id] = "synced"
-                    return True
-                return False
-            if action == "update":
-                if not google_id:
-                    return self._perform_sync_action({**entry, "action": "create"})
-                result = self.google_integration.update_task(
-                    self.google_task_list_id,
-                    google_id,
-                    title=payload.get("title") or (task.title if task else None),
-                    notes=payload.get("description")
-                    or (task.description if task else None),
-                    completed=(
-                        payload.get("completed")
-                        if payload.get("completed") is not None
-                        else (task.completed if task else None)
-                    ),
-                )
-                if result is not None:
-                    self._sync_states[task_id] = "synced"
-                    return True
-                return False
-            if action == "delete":
-                if not google_id:
-                    return True
-                success = self.google_integration.delete_task(
-                    self.google_task_list_id, google_id
-                )
-                if success and task_id:
-                    self._sync_states[task_id] = "synced"
-                return success
-        except Exception as exc:
-            logger.warning("Sync action %s failed for %s: %s", action, task_id, exc)
-            entry["last_error"] = str(exc)
-            self._sync_states[task_id] = "error"
-            return False
-        return False
-
-    def _sync_new_task(self, task: Task) -> None:
-        if not self.google_integration:
-            return
-
-        def _worker():
-            if not self._can_sync():
-                self._enqueue_sync("create", task)
-                return
-            try:
-                result = self.google_integration.create_task(
-                    self.google_task_list_id, task.title, task.description
-                )
-                if result and result.get("id"):
-                    task.google_id = result["id"]
-                    self._sync_states[task.id] = "synced"
-                    self.save_tasks()
-                else:
-                    self._enqueue_sync("create", task)
-            except Exception:
-                self._enqueue_sync("create", task)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _sync_task_update(self, task: Task) -> None:
-        if not self.google_integration:
-            return
-
-        def _worker():
-            if not self._can_sync():
-                self._enqueue_sync("update", task)
-                return
-            try:
-                if not task.google_id:
-                    self._enqueue_sync("create", task)
-                    return
-                result = self.google_integration.update_task(
-                    self.google_task_list_id,
-                    task.google_id,
-                    title=task.title,
-                    notes=task.description,
-                    completed=task.completed,
-                )
-                if result is None:
-                    self._enqueue_sync("update", task)
-                else:
-                    self._sync_states[task.id] = "synced"
-            except Exception:
-                self._enqueue_sync("update", task)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _sync_task_delete(self, task: Task) -> None:
-        if not self.google_integration:
-            return
-
-        def _worker():
-            if not self._can_sync():
-                if task.google_id:
-                    self._enqueue_sync("delete", task)
-                return
-            if not task.google_id:
-                return
-            success = self.google_integration.delete_task(
-                self.google_task_list_id, task.google_id
+    def _send_change(self, entry, google_id):
+        list_id = entry.get("list_id") or self.google_task_list_id
+        if entry["action"] == "delete":
+            return not google_id or self.google_integration.delete_task(
+                list_id, google_id
             )
-            if not success:
-                self._enqueue_sync("delete", task)
+        payload = entry["payload"]
+        if google_id:
+            return (
+                self.google_integration.update_task(
+                    list_id,
+                    google_id,
+                    title=payload["title"],
+                    notes=payload.get("description", ""),
+                    completed=payload.get("completed", False),
+                )
+                is not None
+            )
+        result = self.google_integration.create_task(
+            list_id,
+            payload["title"],
+            payload.get("description", ""),
+            completed=payload.get("completed", False),
+        )
+        if not result or not result.get("id"):
+            return False
+        with self._lock:
+            task = self.get_task_by_id(entry["task_id"])
+            if task:
+                task.google_id = result["id"]
+                task.google_list_id = list_id
+                self.save_tasks()
+            # An edit or deletion can arrive while Google is creating the task.
+            for pending in self._sync_queue:
+                if pending["task_id"] == entry["task_id"]:
+                    pending["google_id"] = result["id"]
+                    pending["list_id"] = list_id
+            self._save_sync_queue()
+        return True
 
-        threading.Thread(target=_worker, daemon=True).start()
+    def _schedule_change(self, action, task):
+        account = self.google_integration
+        if account and (task.google_id or account.is_enabled() or account.has_token()):
+            self._enqueue_sync(action, task)
+            self._process_sync_queue_async()
 
     @staticmethod
     def _parse_timestamp(value: Optional[str]) -> Optional[datetime]:
@@ -1391,148 +1356,117 @@ class TaskManager:
         try:
             if value.endswith("Z"):
                 value = value.replace("Z", "+00:00")
-            return datetime.fromisoformat(value)
+            return datetime.fromisoformat(value).astimezone()
         except Exception:
             return None
-
-    def _remote_task_matches_today(
-        self, remote_task: Dict[str, Any], today_key: str
-    ) -> bool:
-        """Filter remote tasks to only those updated or due today."""
-        for key in ("due", "updated", "completed"):
-            ts = self._parse_timestamp(remote_task.get(key))
-            if ts and ts.strftime("%Y-%m-%d") == today_key:
-                return True
-        return False
 
     def sync_with_cloud(self) -> Dict[str, int]:
         """Bidirectional sync between local tasks and Google Tasks."""
         summary = {"pushed": 0, "pulled": 0, "updated": 0, "queued": 0}
-        if not self._can_sync():
-            summary["queued"] = len(self._sync_queue)
-            return summary
-
-        self._process_sync_queue(force=False)
-
-        today_key = self.get_today_key()
-        local_tasks = self.get_all_tasks()
-        try:
-            remote_tasks = self.google_integration.fetch_remote_tasks(
-                self.google_task_list_id, include_completed=True
-            )
-        except Exception as exc:
-            logger.warning("Failed to fetch remote tasks: %s", exc)
-            return summary
-
-        remote_by_id = {t.get("id"): t for t in remote_tasks if t.get("id")}
-        local_by_gid = {t.google_id: t for t in local_tasks if t.google_id}
-
-        # Push local tasks that are missing a google_id.
-        for task in local_tasks:
-            if task.google_id:
-                continue
-            try:
-                created = self.google_integration.create_task(
-                    self.google_task_list_id, task.title, task.description
+        with self._cloud_lock:
+            if self._can_sync():
+                with self._lock:
+                    list_id = self.google_task_list_id
+                    since = self._google_checkpoint
+                    account = self.google_integration
+                remote = account.fetch_remote_tasks(
+                    list_id, include_completed=True, updated_min=since
                 )
-                if created and created.get("id"):
-                    task.google_id = created["id"]
-                    task.touch()
-                    if task.completed:
-                        self.google_integration.update_task(
-                            self.google_task_list_id,
-                            task.google_id,
-                            title=task.title,
-                            notes=task.description,
-                            completed=True,
+                with self._lock:
+                    if (
+                        list_id != self.google_task_list_id
+                        or account is not self.google_integration
+                        or not self._can_sync()
+                    ):
+                        return summary
+                    self._merge_remote(remote, summary)
+                    # Google supplies RFC 3339 timestamps. Include the last seen
+                    # timestamp on the next read so changes on its boundary survive.
+                    timestamps = [r["updated"] for r in remote if r.get("updated")]
+                    if since:
+                        timestamps.append(since)
+                    if timestamps:
+                        self._google_checkpoint = max(
+                            timestamps, key=self._parse_timestamp
                         )
-                    summary["pushed"] += 1
-                else:
-                    self._enqueue_sync("create", task)
-                    summary["queued"] += 1
-            except Exception as exc:
-                logger.debug("Queueing task %s for later sync: %s", task.id, exc)
-                self._enqueue_sync("create", task)
-                summary["queued"] += 1
-
-        # Pull remote tasks not present locally.
-        for remote_id, remote_task in remote_by_id.items():
-            if remote_id in local_by_gid:
-                continue
-            bucket_key = self._remote_task_bucket_key(remote_task, today_key)
-            task = Task(
-                id=f"{bucket_key}_{remote_id}",
-                title=remote_task.get("title", "Untitled Task"),
-                description=remote_task.get("notes", ""),
-                completed=remote_task.get("status") == "completed",
-                pomodoros_planned=1,
-                pomodoros_completed=0,
-                created_at=(
-                    remote_task.get("updated")
-                    or remote_task.get("due")
-                    or datetime.now().isoformat()
-                ),
-                updated_at=remote_task.get("updated", ""),
-                completed_at=remote_task.get("completed"),
-                google_id=remote_id,
-            )
-            self.tasks.setdefault(bucket_key, []).append(task)
-            local_by_gid[remote_id] = task
-            summary["pulled"] += 1
-
-        # Resolve conflicts based on the latest known update timestamp.
-        for google_id, task in local_by_gid.items():
-            remote_task = remote_by_id.get(google_id)
-            if not remote_task:
-                continue
-            remote_updated = self._parse_timestamp(
-                remote_task.get("updated") or remote_task.get("completed")
-            )
-            local_updated = self._parse_timestamp(task.updated_at or task.created_at)
-            remote_completed = remote_task.get("status") == "completed"
-            remote_completed_at = remote_task.get("completed")
-            remote_title = remote_task.get("title", task.title)
-            remote_notes = remote_task.get("notes", "")
-
-            if remote_updated and (not local_updated or remote_updated > local_updated):
-                changed = (
-                    task.title != remote_title
-                    or task.description != remote_notes
-                    or task.completed != remote_completed
-                    or task.completed_at != remote_completed_at
+                summary.update(
+                    {k: summary[k] + v for k, v in self._process_sync_queue().items()}
                 )
-                if changed:
-                    task.title = remote_title
-                    task.description = remote_notes
-                    task.completed = remote_completed
-                    task.completed_at = remote_completed_at
-                    task.updated_at = remote_task.get(
-                        "updated", remote_completed_at or task.updated_at
-                    )
-                    summary["updated"] += 1
-            elif local_updated and (
-                not remote_updated or local_updated > remote_updated
-            ):
-                try:
-                    updated = self.google_integration.update_task(
-                        self.google_task_list_id,
-                        google_id,
-                        title=task.title,
-                        notes=task.description,
-                        completed=task.completed,
-                    )
-                    if updated is None:
-                        self._enqueue_sync("update", task)
-                        summary["queued"] += 1
-                    else:
-                        summary["updated"] += 1
-                except Exception:
-                    self._enqueue_sync("update", task)
-                    summary["queued"] += 1
-
-        self._promote_incomplete_tasks_to_today()
-        self.save_tasks()
+            with self._lock:
+                summary["queued"] = len(self._sync_queue)
         return summary
+
+    def _merge_remote(self, remote, summary):
+        today = self.get_today_key()
+        tasks = self.get_all_tasks()
+        linked = {t.google_id: t for t in tasks if t.google_id}
+        pending_ids = {e["task_id"] for e in self._sync_queue}
+        pending_remote = {e.get("google_id") for e in self._sync_queue}
+        for task in tasks:
+            if (
+                not task.google_id
+                and task.id not in pending_ids
+                and self._sync_states.get(task.id) != "error"
+            ):
+                self._enqueue_sync("create", task)
+        changed = False
+        for record in remote:
+            gid = record.get("id")
+            if not gid or gid in pending_remote:
+                continue
+            task = linked.get(gid)
+            if task and (
+                task.id in pending_ids or self._sync_states.get(task.id) == "error"
+            ):
+                continue
+            completed = record.get("status") == "completed"
+            if record.get("deleted"):
+                if task:
+                    day, index, _ = self._find_task_location(task.id)
+                    self.tasks[day].pop(index)
+                    summary["updated"] += 1
+                    changed = True
+                continue
+            if task is None:
+                if record.get("hidden") and completed:
+                    continue  # Only keep archived Google tasks already tracked locally.
+                day = self._remote_task_bucket_key(record, today)
+                task = Task(
+                    id=f"{day}_{gid}",
+                    google_id=gid,
+                    google_list_id=self.google_task_list_id,
+                    title=record.get("title", ""),
+                    description=record.get("notes", ""),
+                    completed=completed,
+                    created_at=record.get("updated", ""),
+                    updated_at=record.get("updated", ""),
+                    completed_at=record.get("completed"),
+                )
+                self.tasks.setdefault(day, []).append(task)
+                summary["pulled"] += 1
+                changed = True
+                continue
+            title, notes = record.get("title", task.title), record.get("notes", "")
+            if (task.title, task.description, task.completed) == (
+                title,
+                notes,
+                completed,
+            ):
+                continue
+            local_at = self._parse_timestamp(task.updated_at or task.created_at)
+            google_at = self._parse_timestamp(
+                record.get("updated") or record.get("completed")
+            )
+            if local_at and (not google_at or local_at > google_at):
+                self._enqueue_sync("update", task)
+            else:
+                task.title, task.description, task.completed = title, notes, completed
+                task.updated_at = record.get("updated") or task.updated_at
+                task.completed_at = record.get("completed")
+                summary["updated"] += 1
+                changed = True
+        if self._promote_incomplete_tasks_to_today() or changed:
+            self.save_tasks()
 
     def get_sync_status(self, task_id: str) -> str:
         """Return sync status for UI indicator."""
@@ -1548,20 +1482,26 @@ class TaskManager:
         return "local"
 
     def load_tasks(self):
+        migrated_links = False
         if self.tasks_file.exists():
             try:
                 with open(self.tasks_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 for date_key, task_list in data.items():
                     self.tasks[date_key] = [Task.from_dict(td) for td in task_list]
-            except json.JSONDecodeError:
+                    # Older task files stored only the selected list in settings.
+                    for task in self.tasks[date_key]:
+                        if task.google_id and not task.google_list_id:
+                            task.google_list_id = self.google_task_list_id
+                            migrated_links = True
+            except (ValueError, TypeError, AttributeError):
                 logger.exception("Error loading tasks from %s", self.tasks_file)
                 _quarantine_file(self.tasks_file, "corrupt")
                 self.tasks = {}
             except Exception:
                 logger.exception("Error loading tasks from %s", self.tasks_file)
                 self.tasks = {}
-        if self._promote_incomplete_tasks_to_today():
+        if self._promote_incomplete_tasks_to_today() or migrated_links:
             self.save_tasks()
 
     def save_tasks(self):
@@ -1570,125 +1510,128 @@ class TaskManager:
                 date_key: [t.to_dict() for t in task_list]
                 for date_key, task_list in self.tasks.items()
             }
-        threading.Thread(target=self._write_tasks, args=(data,), daemon=True).start()
-
-    def _write_tasks(self, data: dict):
-        with self._lock:
-            try:
-                _atomic_write_text(
-                    self.tasks_file,
-                    json.dumps(data, indent=2, ensure_ascii=False),
-                )
-            except OSError:
-                logger.exception("Error saving tasks to %s", self.tasks_file)
+            _atomic_write_text(
+                self.tasks_file, json.dumps(data, indent=2, ensure_ascii=False)
+            )
 
     def get_today_tasks(self) -> List[Task]:
-        return self.tasks.get(self.get_today_key(), [])
+        with self._lock:
+            return list(self.tasks.get(self.get_today_key(), []))
 
     def add_task(
         self, title: str, description: str = "", pomodoros_planned: int = 1
     ) -> Task:
-        today_key = self.get_today_key()
-        task_id = f"{today_key}_{datetime.now().strftime('%H%M%S%f')}"
-        task = Task(
-            id=task_id,
-            title=title,
-            description=description,
-            pomodoros_planned=pomodoros_planned,
-        )
-        if today_key not in self.tasks:
-            self.tasks[today_key] = []
-        self.tasks[today_key].insert(0, task)
-        self.save_tasks()
-        self._sync_new_task(task)
-        return task
+        with self._lock:
+            today_key = self.get_today_key()
+            task_id = f"{today_key}_{datetime.now().strftime('%H%M%S%f')}"
+            task = Task(
+                id=task_id,
+                title=title,
+                description=description,
+                pomodoros_planned=pomodoros_planned,
+            )
+            if today_key not in self.tasks:
+                self.tasks[today_key] = []
+            self.tasks[today_key].insert(0, task)
+            self.save_tasks()
+            self._schedule_change("create", task)
+            return task
 
     def complete_task(self, task_id: str) -> bool:
-        task = self.get_task_by_id(task_id)
-        if task:
-            task.mark_complete()
-            self.save_tasks()
-            self._sync_task_update(task)
-            return True
-        return False
+        with self._lock:
+            task = self.get_task_by_id(task_id)
+            if task:
+                task.mark_complete()
+                self.save_tasks()
+                self._schedule_change("update", task)
+                return True
+            return False
 
     def uncomplete_task(self, task_id: str) -> bool:
-        task = self.get_task_by_id(task_id)
-        if task:
-            task.mark_incomplete()
-            self.save_tasks()
-            self._sync_task_update(task)
-            return True
-        return False
+        with self._lock:
+            task = self.get_task_by_id(task_id)
+            if task:
+                task.mark_incomplete()
+                self.save_tasks()
+                self._schedule_change("update", task)
+                return True
+            return False
 
     def toggle_task_completion(self, task_id: str) -> bool:
-        task = self.get_task_by_id(task_id)
-        if task:
-            if task.completed:
-                task.mark_incomplete()
-            else:
-                task.mark_complete()
-            self.save_tasks()
-            self._sync_task_update(task)
-            return True
-        return False
+        with self._lock:
+            task = self.get_task_by_id(task_id)
+            if task:
+                if task.completed:
+                    task.mark_incomplete()
+                else:
+                    task.mark_complete()
+                self.save_tasks()
+                self._schedule_change("update", task)
+                return True
+            return False
 
     def add_pomodoro_to_task(self, task_id: str) -> bool:
-        task = self.get_task_by_id(task_id)
-        if task:
-            task.add_pomodoro()
-            self.save_tasks()
-            return True
-        return False
+        with self._lock:
+            task = self.get_task_by_id(task_id)
+            if task:
+                task.add_pomodoro()
+                self.save_tasks()
+                return True
+            return False
 
     def remove_pomodoro_from_task(self, task_id: str) -> bool:
-        task = self.get_task_by_id(task_id)
-        if task and task.pomodoros_completed > 0:
-            task.remove_pomodoro()
-            self.save_tasks()
-            return True
-        return False
+        with self._lock:
+            task = self.get_task_by_id(task_id)
+            if task and task.pomodoros_completed > 0:
+                task.remove_pomodoro()
+                self.save_tasks()
+                return True
+            return False
 
     def get_task_by_id(self, task_id: str) -> Optional[Task]:
         _, _, task = self._find_task_location(task_id)
         return task
 
     def delete_task(self, task_id: str) -> bool:
-        date_key, _, task = self._find_task_location(task_id)
-        if not date_key:
-            return False
-        if task:
-            self._sync_task_delete(task)
-        self.tasks[date_key] = [t for t in self.tasks[date_key] if t.id != task_id]
-        if not self.tasks[date_key]:
-            del self.tasks[date_key]
-        self.save_tasks()
-        return True
+        with self._lock:
+            date_key, _, task = self._find_task_location(task_id)
+            if not date_key:
+                return False
+            self.tasks[date_key] = [t for t in self.tasks[date_key] if t.id != task_id]
+            if not self.tasks[date_key]:
+                del self.tasks[date_key]
+            self._schedule_change("delete", task)
+            self.save_tasks()
+            return True
 
     def reorder_tasks(self, task_id: str, dest_index: int) -> bool:
         """Move task with task_id to dest_index position in today's list."""
-        today_key = self.get_today_key()
-        if today_key not in self.tasks:
-            return False
-        task_list = self.tasks[today_key]
-        src_index = next((i for i, t in enumerate(task_list) if t.id == task_id), -1)
-        if src_index < 0:
-            return False
-        dest_index = max(0, min(dest_index, len(task_list) - 1))
-        task = task_list.pop(src_index)
-        task_list.insert(dest_index, task)
-        self.save_tasks()
-        return True
+        with self._lock:
+            today_key = self.get_today_key()
+            if today_key not in self.tasks:
+                return False
+            task_list = self.tasks[today_key]
+            src_index = next(
+                (i for i, t in enumerate(task_list) if t.id == task_id), -1
+            )
+            if src_index < 0:
+                return False
+            dest_index = max(0, min(dest_index, len(task_list) - 1))
+            task = task_list.pop(src_index)
+            task_list.insert(dest_index, task)
+            self.save_tasks()
+            return True
 
     def update_task_title(self, task_id: str, new_title: str) -> bool:
-        task = self.get_task_by_id(task_id)
-        if task:
-            task.title = new_title
-            task.touch()
-            self.save_tasks()
-            self._sync_task_update(task)
-            return True
-        return False
+        with self._lock:
+            task = self.get_task_by_id(task_id)
+            if task:
+                task.title = new_title
+                task.touch()
+                self.save_tasks()
+                self._schedule_change("update", task)
+                return True
+            return False
 
     def get_incomplete_tasks(self) -> List[Task]:
         return [t for t in self.get_today_tasks() if not t.completed]

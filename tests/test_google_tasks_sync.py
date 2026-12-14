@@ -19,10 +19,12 @@ class StubGoogleIntegration:
     def is_enabled(self):
         return True
 
-    def fetch_remote_tasks(self, task_list_id, include_completed=True):
+    def fetch_remote_tasks(
+        self, task_list_id, include_completed=True, updated_min=None
+    ):
         return list(self.remote_tasks)
 
-    def create_task(self, task_list_id, title, notes="", due=None):
+    def create_task(self, task_list_id, title, notes="", due=None, *, completed=False):
         google_id = f"created-{len(self.created) + 1}"
         self.created.append(
             {
@@ -30,6 +32,7 @@ class StubGoogleIntegration:
                 "title": title,
                 "notes": notes,
                 "due": due,
+                "completed": completed,
                 "id": google_id,
             }
         )
@@ -293,7 +296,7 @@ def test_sync_queue_respects_backoff_during_cloud_sync(tmp_path):
 
     summary = manager.sync_with_cloud()
 
-    assert summary["queued"] == 0
+    assert summary["queued"] == 1
     assert integration.deleted == []
     assert len(manager._sync_queue) == 1
 
@@ -362,3 +365,139 @@ def test_task_list_display_prefers_title_and_handles_duplicates():
 
     assert first == "Work"
     assert second == "Work (list-2)"
+
+
+def test_hidden_google_completion_is_applied_with_real_utc_timestamp(tmp_path):
+    from datetime import timezone
+
+    manager = TaskManager(data_dir=tmp_path)
+    task = manager.add_task("Finish notes")
+    task.google_id = "existing"
+    task.updated_at = (datetime.now() - timedelta(hours=2)).isoformat()
+    stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    remote = {
+        "id": "existing",
+        "title": task.title,
+        "hidden": True,
+        "status": "completed",
+        "updated": stamp,
+    }
+    manager.google_integration = StubGoogleIntegration(
+        [remote, {**remote, "id": "archived"}]
+    )
+    assert manager.sync_with_cloud()["updated"] == 1
+    assert task.completed and len(manager.get_all_tasks()) == 1
+    assert manager._google_checkpoint == stamp
+    assert manager.sync_with_cloud()["updated"] == 0
+    assert not manager.google_integration.updated
+
+
+def test_delete_survives_network_failure_and_restart(tmp_path, monkeypatch):
+    manager = TaskManager(data_dir=tmp_path)
+    task = manager.add_task("Remove once")
+    task.google_id = "remote"
+    manager.google_integration = StubGoogleIntegration()
+    monkeypatch.setattr(manager, "_process_sync_queue_async", lambda: None)
+
+    def offline(*args):
+        raise OSError("temporary network error")
+
+    manager.google_integration.delete_task = offline
+    manager.delete_task(task.id)
+    manager._process_sync_queue()
+    assert manager._sync_queue[0]["retries"] == 1
+
+    restored = TaskManager(data_dir=tmp_path)
+    account = StubGoogleIntegration(
+        [{"id": "remote", "title": task.title, "status": "needsAction"}]
+    )
+    restored.google_integration = account
+    assert restored.sync_with_cloud()["queued"] == 1
+    assert not restored.get_all_tasks()
+    restored._process_sync_queue(force=True)
+    assert not restored._sync_queue
+    assert account.deleted == [{"task_list_id": "@default", "task_id": "remote"}]
+
+
+def test_deleting_during_insert_keeps_the_returned_google_id(tmp_path):
+    import threading
+
+    manager = TaskManager(data_dir=tmp_path)
+    account = StubGoogleIntegration()
+    started, release = threading.Event(), threading.Event()
+    insert = account.create_task
+
+    def delayed(*args, **kwargs):
+        started.set()
+        assert release.wait(4)
+        return insert(*args, **kwargs)
+
+    account.create_task = delayed
+    manager.google_integration = account
+    task = manager.add_task("Short-lived")
+    try:
+        assert started.wait(2)
+        worker = manager._queue_worker
+        manager.update_task_title(task.id, "Edited while sending")
+        manager.delete_task(task.id)
+    finally:
+        release.set()
+    worker.join(4)
+    assert not worker.is_alive()
+    assert len(account.created) == 1
+    assert account.deleted == [{"task_list_id": "@default", "task_id": "created-1"}]
+    assert not manager._sync_queue and not manager.get_all_tasks()
+
+
+def test_google_fetch_reads_every_page_and_passes_change_filter(tmp_path):
+    from unittest.mock import Mock
+
+    integration = GoogleIntegration(tmp_path)
+    integration.is_enabled = lambda: True
+    resource = Mock()
+    integration.tasks_service = Mock()
+    integration.tasks_service.tasks.return_value = resource
+    first, second = Mock(), Mock()
+    resource.list.return_value = first
+    first.execute.return_value = {"items": [{"id": "first"}], "nextPageToken": "next"}
+    second.execute.return_value = {"items": [{"id": "second", "deleted": True}]}
+    resource.list_next.side_effect = [second, None]
+    stamp = "2026-11-27T12:00:00.000Z"
+    assert [
+        r["id"] for r in integration.fetch_remote_tasks("list", updated_min=stamp)
+    ] == ["first", "second"]
+    args = resource.list.call_args.kwargs
+    assert args["updatedMin"] == stamp and args["showHidden"] and args["showDeleted"]
+
+
+def test_remote_tombstone_does_not_delete_unrelated_local_tasks(tmp_path):
+    manager = TaskManager(data_dir=tmp_path)
+    removed = manager.add_task("Removed on phone")
+    removed.google_id = "removed"
+    keep = manager.add_task("Still here")
+    keep.google_id = "keep"
+    manager.google_integration = StubGoogleIntegration(
+        [{"id": "removed", "deleted": True}]
+    )
+    assert manager.sync_with_cloud()["updated"] == 1
+    assert [t.id for t in manager.get_all_tasks()] == [keep.id]
+
+
+def test_linked_tasks_keep_their_google_list_after_switch_and_restart(tmp_path):
+    account = StubGoogleIntegration([{"id": "linked", "title": "Work task"}])
+    manager = TaskManager(tmp_path, account, "work")
+    manager.sync_with_cloud()
+    manager = TaskManager(tmp_path, account, "personal")
+    task = manager.get_all_tasks()[0]
+    manager.complete_task(task.id)
+    manager._process_sync_queue()
+    assert account.updated[-1]["task_list_id"] == "work"
+    assert account.updated[-1]["completed"]
+
+
+def test_local_only_task_does_not_create_a_sync_queue(tmp_path):
+    integration = GoogleIntegration(tmp_path)
+    manager = TaskManager(tmp_path, integration)
+    task = manager.add_task("Local task")
+    manager.complete_task(task.id)
+    assert not manager._sync_queue_file.exists()

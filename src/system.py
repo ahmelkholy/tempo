@@ -48,7 +48,11 @@ def _default_app_home(project_root: Path) -> Path:
         (project_root / ".git").exists() or (project_root / "config.yml").exists()
     ):
         return project_root
+    return _user_app_home()
 
+
+def _user_app_home() -> Path:
+    """The per-user app folder that installed copies of Tempo share."""
     system = platform.system()
     if system == "Windows":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
@@ -57,6 +61,19 @@ def _default_app_home(project_root: Path) -> Path:
         return Path.home() / "Library" / "Application Support" / "focus"
     base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
     return Path(base) / "focus"
+
+
+def chrome_mix_folder(config) -> Path:
+    """One Chrome extension folder, and so one pairing, per user.
+
+    Chrome holds a single Tempo Mix copy per profile. A source checkout and the
+    packaged app share this folder so either can read the personal Mix.
+    A config outside the app home (tests, a custom FOCUS_HOME) keeps its own.
+    """
+    home = config.config_path.parent
+    if not os.environ.get("FOCUS_HOME") and home.resolve() == APP_HOME.resolve():
+        home = _user_app_home()
+    return home / "data" / "chrome-mix"
 
 
 PROJECT_ROOT: Path = _find_project_root()
@@ -225,8 +242,13 @@ def youtube_source_kind(link: str) -> str:
     return "radio" if playlist.startswith("RD") else "playlist" if playlist else "video"
 
 
-def _mix_watch_url(source, remembered):
-    """Preserve the Mix while opening a shared link or a remembered song."""
+def _mix_watch_url(source, remembered, public=False):
+    """Preserve the Mix while opening a shared link or a remembered song.
+
+    YouTube serves a personal "My Mix" (``RDMM…``) only to its signed-in
+    owner. Without an account the same song's public radio (``RD<video>``)
+    is the closest queue, so ``public`` swaps one for the other.
+    """
 
     import re
     from urllib.parse import parse_qs, urlencode, urlsplit
@@ -235,6 +257,13 @@ def _mix_watch_url(source, remembered):
     query = parse_qs(parsed.query)
     mix_id = query["list"][0]
     video = (query.get("v") or [""])[0]
+    if public and mix_id.startswith("RDMM"):
+        seed = mix_id[4:] if re.fullmatch(r"[a-zA-Z0-9_-]{11}", mix_id[4:]) else video
+        if re.fullmatch(r"[a-zA-Z0-9_-]{11}", seed):
+            mix_id = "RD" + seed
+            query["list"] = [mix_id]
+            parsed = parsed._replace(query=urlencode(query, doseq=True))
+            source = parsed.geturl()
     if youtube_source_kind(remembered):
         last = parse_qs(urlsplit(remembered).query).get("v", [""])[0]
         if last != video and re.fullmatch(r"[a-zA-Z0-9_-]{11}", last):
@@ -289,6 +318,7 @@ _CHROME_SIGNED_OUT = "Sign in to YouTube in the Chrome profile with Tempo Mix en
 _CHROME_CONNECTION_ERROR = (
     "Enable Tempo Mix in your Chrome profile, then return to the timer."
 )
+_MIX_CHANGED = "YouTube changed this Mix. Reopen the Mix to load its current order."
 _CHROME_CONNECTION_ERRORS = {
     "extension": _CHROME_CONNECTION_ERROR,
     "pairing": "Chrome is paired with another timer folder. Load the folder shown in Connect Chrome.",
@@ -353,7 +383,7 @@ def _music_failure_reason(line: str) -> Optional[str]:
     if "focus mix: youtube returned only one song" in text:
         return _CHROME_CONNECTION_ERRORS["mix"]
     if "focus mix:" in text:
-        return "YouTube changed this Mix. Reopen the Mix to load its current order."
+        return _MIX_CHANGED
     if "unsupported url" in text or "no suitable extractor" in text:
         return "The YouTube playback helper could not open this link. Update the helper and retry."
     if "playlist does not exist" in text or "playlist is private" in text:
@@ -663,13 +693,21 @@ class MusicController:
             mpv_args.append("--shuffle=no")
             mpv_args.append("--ytdl-raw-options-append=yes-playlist=")
         if source_kind == "radio":
-            env["FOCUS_MIX_ID"], media_url = _mix_watch_url(playlist_path, remembered)
+            env["FOCUS_MIX_ID"], media_url = _mix_watch_url(
+                playlist_path, remembered, public=not self._using_chrome
+            )
             if self._using_chrome:
                 env["FOCUS_MIX_ACCOUNT"] = "1"
             if self._using_chrome and connection is True:
-                env["FOCUS_MIX_CONNECTION"] = str(
-                    self.config.config_path.parent / "data" / "chrome-mix"
-                )
+                try:
+                    from .chrome_setup import prepare_extension
+
+                    # Keep every extension copy current and on one pairing.
+                    folder = prepare_extension(self.config)
+                except (OSError, ValueError):
+                    logger.warning("Could not refresh Tempo Mix", exc_info=True)
+                    folder = chrome_mix_folder(self.config)
+                env["FOCUS_MIX_CONNECTION"] = str(folder)
             plugins = Path(__file__).with_name("radio_plugins")
             mpv_args.extend(
                 [
@@ -1003,16 +1041,16 @@ class MusicController:
                 and self._using_chrome
                 and youtube_source_kind(self.current_playlist or "") == "radio"
                 and (
-                    self.last_error == _CHROME_COOKIE_ERROR
+                    self.last_error in (_CHROME_COOKIE_ERROR, _MIX_CHANGED)
                     or self.last_error in _CHROME_CONNECTION_ERRORS.values()
                 )
             ):
-                # A network error or an unavailable Mix says nothing about pairing.
-                if self.last_error in (
-                    _CHROME_COOKIE_ERROR,
-                    _CHROME_CONNECTION_ERRORS["extension"],
-                    _CHROME_CONNECTION_ERRORS["pairing"],
-                ):
+                # Any account-side Mix failure gets one public attempt. A paired
+                # extension stays enabled: Chrome may be closed, still starting,
+                # or briefly reloading, and the next song or start asks it again.
+                # Unreadable browser cookies switch to the extension prompt
+                # instead of asking the system keychain on every start.
+                if self.last_error == _CHROME_COOKIE_ERROR:
                     self.config.set("chrome_mix_connection", False)
                     self.config.save_config()
                 paused, on_break = self._pause_requested, self._paused_for_break

@@ -8,7 +8,9 @@ from .core import _atomic_write_text, _config_write_lock
 
 
 def prepare_extension(config):
-    folder = config.config_path.parent / "data" / "chrome-mix"
+    from .system import chrome_mix_folder
+
+    folder = chrome_mix_folder(config)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     templates = Path(__file__).with_name("chrome_mix_extension")
     pair = folder / "pairing.json"
@@ -18,12 +20,31 @@ def prepare_extension(config):
         key = json.loads(pair.read_text(encoding="utf-8"))
         if not isinstance(key, str) or len(key) != 64:
             raise ValueError("The Chrome pairing file is damaged.")
-        for name in ("mix.js", "connect.js", "manifest.json"):
-            content = (templates / name).read_text(encoding="utf-8")
-            dest = folder / name
-            if not dest.exists() or dest.read_text(encoding="utf-8") != content:
-                _atomic_write_text(dest, content)
+        _refresh(folder, templates, None)
+    # Chrome may still load an older per-checkout copy of the extension. Keep it
+    # current and on the same pairing so whichever copy Chrome has answers.
+    legacy = config.config_path.parent / "data" / "chrome-mix"
+    if legacy != folder and (legacy / "manifest.json").is_file():
+        with _config_write_lock(legacy / "pairing.json"):
+            _refresh(legacy, templates, key)
     return folder
+
+
+def _refresh(folder, templates, key):
+    files = {
+        name: (templates / name).read_text(encoding="utf-8")
+        for name in ("mix.js", "connect.js", "manifest.json")
+    }
+    if key is not None:
+        files["pairing.json"] = json.dumps(key)
+    for name, content in files.items():
+        dest = folder / name
+        try:
+            current = dest.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            current = None
+        if current != content:
+            _atomic_write_text(dest, content)
 
 
 def connect_on_install(watch, folder):

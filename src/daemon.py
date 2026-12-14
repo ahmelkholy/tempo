@@ -376,12 +376,11 @@ app = FastAPI(title="Tempo Daemon", version=__version__)
 # Global state machine instance
 state_machine = UltradianStateMachine()
 
-google_config_dir = Path.home() / ".ultimate-focus-timer"
 daemon_config = ConfigManager()
 SYNC_INTERVAL_SECONDS = max(
     300, int(daemon_config.get("daemon_sync_interval_seconds", 900))
 )
-daemon_google_integration = create_google_integration(google_config_dir)
+daemon_google_integration = create_google_integration()
 daemon_task_manager = TaskManager(
     data_dir=DATA_DIR,
     google_integration=daemon_google_integration,

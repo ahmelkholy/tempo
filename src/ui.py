@@ -40,6 +40,7 @@ from .google_integration import (
     GOOGLE_OAUTH_SETUP_URL,
     GOOGLE_TASKS_API_OVERVIEW_URL,
     create_google_integration,
+    google_config_directory,
 )
 from .system import (
     EXPORTS_DIR,
@@ -2657,10 +2658,12 @@ class SettingsDialog:
         config_manager,
         google_integration=None,
         task_manager: Optional[TaskManager] = None,
+        request_sync=None,
     ):
         self.config = config_manager
         self.google_integration = google_integration
         self.task_manager = task_manager
+        self.request_sync = request_sync
         self.result = False
 
         self.dialog = tk.Toplevel(parent)
@@ -2670,7 +2673,7 @@ class SettingsDialog:
         default_credentials_path = (
             str(self.google_integration.credentials_file)
             if self.google_integration
-            else str(Path.home() / ".ultimate-focus-timer" / "google_credentials.json")
+            else str(google_config_directory() / "google_credentials.json")
         )
         self.google_credentials_path = tk.StringVar(
             master=self.dialog, value=default_credentials_path
@@ -2873,6 +2876,10 @@ class SettingsDialog:
         ttk.Button(
             actions, text="Disconnect", command=self.disconnect_google_tasks
         ).pack(side="left", padx=5)
+        if self.request_sync:
+            ttk.Button(
+                actions, text="Sync now", command=lambda: self.request_sync(True)
+            ).pack(side="left")
         ttk.Label(tab, text="Task list").grid(
             row=3, columnspan=2, sticky="w", pady=(10, 3)
         )
@@ -2959,20 +2966,6 @@ class SettingsDialog:
                 "Google Tasks",
                 f"{error_prefix}:\n{exc}",
             )
-
-    def _sync_google_tasks_after_connect(self):
-        """Pull Google tasks in the background after a successful connection."""
-        if not self.task_manager:
-            return
-
-        def _worker():
-            try:
-                summary = self.task_manager.sync_with_cloud()
-                logger.info("Google task sync after connect: %s", summary)
-            except Exception:
-                logger.exception("Failed to sync tasks after Google connect")
-
-        threading.Thread(target=_worker, daemon=True).start()
 
     def _browse_credentials_from_dialog(
         self, dialog: tk.Toplevel, connect_after_install: bool = False
@@ -3202,7 +3195,8 @@ class SettingsDialog:
                 str(self.google_integration.credentials_file)
             )
             self._sync_task_manager()
-            self._sync_google_tasks_after_connect()
+            if self.request_sync:
+                self.request_sync(False)
             self.refresh_google_task_lists()
 
         self._account_action(
@@ -3277,7 +3271,8 @@ class SettingsDialog:
             return
         if previous["google_task_list_id"] != changes["google_task_list_id"]:
             self._sync_task_manager()
-            self._sync_google_tasks_after_connect()
+            if self.request_sync:
+                self.request_sync(False)
         self.result = True
         self.dialog.destroy()
 
@@ -3366,7 +3361,7 @@ class FocusGUI:
             self.session_manager = SessionManager(self.config)
 
             # Initialize task manager
-            self.google_config_dir = Path.home() / ".ultimate-focus-timer"
+            self.google_config_dir = google_config_directory()
             self.google_integration = create_google_integration(self.google_config_dir)
             self.task_manager = TaskManager(
                 google_integration=self.google_integration,
@@ -3456,7 +3451,7 @@ class FocusGUI:
 
             # Start update loop
             self._display_update_id = self.schedule_callback(100, self.update_loop)
-            self.schedule_callback(self._cloud_sync_interval_ms, self._auto_sync_tasks)
+            self.schedule_callback(0, self._auto_sync_tasks)
 
         except Exception as e:
             print(f"[X] Error initializing GUI: {e}")
@@ -3484,6 +3479,10 @@ class FocusGUI:
 
         # Handle window close
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+        if sys.platform == "darwin":
+            # Cmd+Q and Dock > Quit bypass WM_DELETE_WINDOW and would leave
+            # the music player running after the timer exits.
+            self.root.createcommand("::tk::mac::Quit", self.on_closing)
 
     def load_window_dimensions(self):
         """Load saved window dimensions or use defaults"""
@@ -4448,9 +4447,10 @@ class FocusGUI:
     def _auto_sync_tasks(self):
         """Periodically sync Google Tasks while the GUI is running."""
         self.schedule_callback(self._cloud_sync_interval_ms, self._auto_sync_tasks)
-        if not self.google_integration or not self.google_integration.is_enabled():
-            return
-        self._run_cloud_sync(notify_user=False)
+        if self.google_integration and (
+            self.google_integration.is_enabled() or self.google_integration.has_token()
+        ):
+            self._run_cloud_sync(notify_user=False)
 
     def _run_cloud_sync(self, notify_user: bool) -> bool:
         """Start a cloud sync if another sync is not already running."""
@@ -4467,6 +4467,9 @@ class FocusGUI:
     def _cloud_sync_worker(self, notify_user: bool) -> None:
         """Run cloud sync off the main thread and marshal UI updates back safely."""
         try:
+            account = self.google_integration
+            if account and not account.is_enabled() and account.has_token():
+                account.reload()
             summary = self.task_manager.sync_with_cloud()
             self._marshal(
                 lambda summary=summary: self._handle_cloud_sync_result(
@@ -4481,6 +4484,7 @@ class FocusGUI:
                     lambda exc=exc: messagebox.showerror(
                         "Sync",
                         f"Cloud sync failed:\n{exc}",
+                        parent=self.root,
                     )
                 )
         finally:
@@ -4499,7 +4503,9 @@ class FocusGUI:
                 logger.info("Background Google task sync: %s", summary)
             return
 
-        if self.google_integration and self.google_integration.is_enabled():
+        if self.google_integration and self.google_integration.last_error:
+            message = self.google_integration.last_error
+        elif self.google_integration and self.google_integration.is_enabled():
             message = (
                 "Sync complete "
                 f"(pushed {summary.get('pushed', 0)}, "
@@ -4513,7 +4519,9 @@ class FocusGUI:
             )
 
         try:
-            messagebox.showinfo("Sync", message)
+            messagebox.showinfo(
+                "Sync", message, parent=self.root.grab_current() or self.root
+            )
         except Exception:
             logger.info(message)
 
@@ -5443,6 +5451,9 @@ class FocusGUI:
             self.config,
             google_integration=self.google_integration,
             task_manager=self.task_manager,
+            request_sync=lambda manual: (
+                self.sync_tasks_now() if manual else self._run_cloud_sync(False)
+            ),
         )
         self.root.wait_window(dialog.dialog)
 

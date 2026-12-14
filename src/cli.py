@@ -67,9 +67,7 @@ class UltimateCLI:
         self.music_controller = MusicController(self.config_manager)
         self.notification_manager = NotificationManager()
         self.session_analyzer = SessionAnalyzer()
-        self.google_integration = create_google_integration(
-            Path.home() / ".ultimate-focus-timer"
-        )
+        self.google_integration = create_google_integration()
         self.task_manager = TaskManager(
             google_integration=self.google_integration,
             google_task_list_id=self.config_manager.get(

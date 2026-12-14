@@ -8,9 +8,11 @@ Connects the local task list with Google Tasks.
 import importlib.util
 import json
 import logging
+import os
 import pickle
 import re
 import time
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
@@ -226,8 +228,25 @@ class GoogleIntegration:
         """Create Google Tasks service client."""
         if not self.creds:
             raise RuntimeError("Google credentials are not loaded")
+        from google_auth_httplib2 import AuthorizedHttp
+        from googleapiclient.http import HttpRequest
+        from httplib2 import Http
+
+        # Settings and task sync may run on different short-lived threads.
+        transports = threading.local()
+        credentials = self.creds
+
+        def request_builder(unused_http, *args, **kwargs):
+            if not hasattr(transports, "http"):
+                transports.http = AuthorizedHttp(credentials, http=Http(timeout=20))
+            return HttpRequest(transports.http, *args, **kwargs)
+
         self.tasks_service = build(
-            "tasks", "v1", credentials=self.creds, cache_discovery=False
+            "tasks",
+            "v1",
+            credentials=credentials,
+            cache_discovery=False,
+            requestBuilder=request_builder,
         )
         self.calendar_service = None
         self.enabled = True
@@ -391,40 +410,33 @@ class GoogleIntegration:
         if not self.is_enabled():
             return []
 
-        try:
-            results = self._execute_with_backoff(
-                "list_task_lists",
-                lambda: self.tasks_service.tasklists().list().execute(),
-            )
-            task_lists = results.get("items", [])
-            return [{"id": tl["id"], "title": tl["title"]} for tl in task_lists]
-        except HttpError as e:
-            logger.error(f"Failed to get task lists: {e}")
-            return []
+        items = self._list_items(
+            self.tasks_service.tasklists(),
+            "list_task_lists",
+            fields="nextPageToken,items(id,title)",
+        )
+        return [{"id": item["id"], "title": item["title"]} for item in items]
+
+    def _list_items(self, resource, action, **params):
+        items = []
+        request = resource.list(maxResults=100, **params)
+        while request is not None:
+            page = self._execute_with_backoff(action, request.execute)
+            items.extend(page.get("items", []))
+            request = resource.list_next(request, page)
+        return items
 
     def get_tasks(self, task_list_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Get tasks from a specific Google Tasks list"""
+        """Get all open tasks in the selected list."""
         if not self.is_enabled():
             return []
-
-        try:
-            results = self._execute_with_backoff(
-                "list_tasks",
-                lambda: (
-                    self.tasks_service.tasks()
-                    .list(
-                        tasklist=task_list_id or DEFAULT_TASK_LIST_ID,
-                        showCompleted=False,
-                        showHidden=False,
-                    )
-                    .execute()
-                ),
-            )
-            tasks = results.get("items", [])
-            return tasks
-        except HttpError as e:
-            logger.error(f"Failed to get tasks: {e}")
-            return []
+        return self._list_items(
+            self.tasks_service.tasks(),
+            "list_tasks",
+            tasklist=task_list_id or DEFAULT_TASK_LIST_ID,
+            showCompleted=False,
+            showHidden=False,
+        )
 
     def create_task(
         self,
@@ -432,6 +444,8 @@ class GoogleIntegration:
         title: str,
         notes: str = "",
         due: Optional[datetime] = None,
+        *,
+        completed: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Create a new task in Google Tasks"""
         if not self.is_enabled():
@@ -440,6 +454,8 @@ class GoogleIntegration:
         try:
             task = {"title": title}
 
+            if completed:
+                task["status"] = "completed"
             if notes:
                 task["notes"] = notes
 
@@ -474,35 +490,18 @@ class GoogleIntegration:
             return None
 
         try:
-            # Get current task
-            task = self._execute_with_backoff(
-                "get_task",
-                lambda: (
-                    self.tasks_service.tasks()
-                    .get(tasklist=task_list_id or DEFAULT_TASK_LIST_ID, task=task_id)
-                    .execute()
-                ),
-            )
-
-            # Update fields
+            task = {}
             if title is not None:
                 task["title"] = title
             if notes is not None:
                 task["notes"] = notes
             if completed is not None:
                 task["status"] = "completed" if completed else "needsAction"
-                if completed:
-                    task["completed"] = datetime.utcnow().strftime(
-                        "%Y-%m-%dT%H:%M:%S.000Z"
-                    )
-                else:
-                    task.pop("completed", None)
-
             result = self._execute_with_backoff(
                 "update_task",
                 lambda: (
                     self.tasks_service.tasks()
-                    .update(
+                    .patch(
                         tasklist=task_list_id or DEFAULT_TASK_LIST_ID,
                         task=task_id,
                         body=task,
@@ -592,30 +591,24 @@ class GoogleIntegration:
             return None
 
     def fetch_remote_tasks(
-        self, task_list_id: Optional[str] = None, include_completed: bool = True
+        self,
+        task_list_id: Optional[str] = None,
+        include_completed: bool = True,
+        updated_min: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Fetch tasks from the primary or specified Google task list."""
         if not self.is_enabled():
             return []
-
-        try:
-            result = self._execute_with_backoff(
-                "fetch_remote_tasks",
-                lambda: (
-                    self.tasks_service.tasks()
-                    .list(
-                        tasklist=task_list_id or DEFAULT_TASK_LIST_ID,
-                        showCompleted=include_completed,
-                        showHidden=False,
-                        maxResults=100,
-                    )
-                    .execute()
-                ),
-            )
-            return result.get("items", [])
-        except HttpError as e:
-            logger.error(f"Failed to fetch remote tasks: {e}")
-            return []
+        return self._list_items(
+            self.tasks_service.tasks(),
+            "fetch_remote_tasks",
+            tasklist=task_list_id or DEFAULT_TASK_LIST_ID,
+            showCompleted=include_completed,
+            showHidden=include_completed,
+            showDeleted=True,
+            **({"updatedMin": updated_min} if updated_min else {}),
+            fields="nextPageToken,items(id,title,notes,status,completed,updated,due,hidden,deleted)",
+        )
 
     def sync_tasks_to_google(
         self, local_tasks: List[Dict[str, Any]], task_list_id: str
@@ -659,9 +652,14 @@ class GoogleIntegration:
             return False
 
 
-def create_google_integration(config_dir: Path) -> GoogleIntegration:
+def google_config_directory() -> Path:
+    home = os.environ.get("FOCUS_HOME")
+    return Path(home).expanduser() if home else Path.home() / ".ultimate-focus-timer"
+
+
+def create_google_integration(config_dir: Optional[Path] = None) -> GoogleIntegration:
     """Factory function to create Google integration instance"""
-    return GoogleIntegration(config_dir)
+    return GoogleIntegration(config_dir or google_config_directory())
 
 
 if __name__ == "__main__":
